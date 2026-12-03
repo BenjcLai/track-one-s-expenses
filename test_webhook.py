@@ -1,5 +1,4 @@
 import base64
-import csv
 import hashlib
 import hmac
 import os
@@ -9,29 +8,29 @@ from typing import Any
 
 import requests
 from fastapi import FastAPI, Header, HTTPException, Request
+from supabase import Client, create_client
 
-CHANNEL_SECRET = os.getenv("LINE_CHANNEL_SECRET", "")
-CHANNEL_ACCESS_TOKEN = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "")
-CSV_FILE = "expenses.csv"
+LINE_CHANNEL_SECRET = os.getenv("LINE_CHANNEL_SECRET", "")
+LINE_CHANNEL_ACCESS_TOKEN = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "")
+SUPABASE_URL = os.getenv("SUPABASE_URL", "")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
+
 TZ_TW = timezone(timedelta(hours=8))
 
+if not SUPABASE_URL or not SUPABASE_KEY:
+    raise RuntimeError("請先設定環境變數 SUPABASE_URL 與 SUPABASE_KEY")
+
+supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 app = FastAPI()
 
 
-def ensure_csv_exists() -> None:
-    if not os.path.exists(CSV_FILE):
-        with open(CSV_FILE, mode="w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.writer(f)
-            writer.writerow(["消費日期", "品項", "金額", "分類", "原始訊息", "記帳時間"])
-
-
 def verify_signature(body_bytes: bytes, signature: str | None) -> bool:
-    if not CHANNEL_SECRET:
+    if not LINE_CHANNEL_SECRET:
         return True
     if not signature:
         return False
     mac = hmac.new(
-        CHANNEL_SECRET.encode("utf-8"),
+        LINE_CHANNEL_SECRET.encode("utf-8"),
         body_bytes,
         hashlib.sha256,
     ).digest()
@@ -163,81 +162,75 @@ def append_expenses(
     raw_text: str,
     replace_date: str | None = None,
 ) -> None:
-    ensure_csv_exists()
-    logged_at = datetime.now(TZ_TW).strftime("%Y-%m-%d %H:%M:%S")
+    logged_at = datetime.now(TZ_TW).isoformat()
 
-    kept_rows: list[list[str]] = []
-    header = ["消費日期", "品項", "金額", "分類", "原始訊息", "記帳時間"]
+    if replace_date:
+        supabase.table("expenses").delete().eq("expense_date", replace_date).execute()
 
-    with open(CSV_FILE, mode="r", newline="", encoding="utf-8-sig") as f:
-        reader = csv.reader(f)
-        rows = list(reader)
-        if rows:
-            header = rows[0]
-            for row in rows[1:]:
-                if not row:
-                    continue
-                row_date = row[0].strip() if len(row) > 0 else ""
-                if replace_date and row_date == replace_date:
-                    continue
-                kept_rows.append(row)
-
-    for r in records:
-        kept_rows.append([
-            r["date"],
-            r["item"],
-            str(r["amount"]),
-            r["category"],
-            raw_text,
-            logged_at,
-        ])
-
-    with open(CSV_FILE, mode="w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.writer(f)
-        writer.writerow(header)
-        writer.writerows(kept_rows)
+    rows_to_insert = [
+        {
+            "expense_date": r["date"],
+            "item": r["item"],
+            "amount": r["amount"],
+            "category": r["category"],
+            "raw_text": raw_text,
+            "logged_at": logged_at,
+        }
+        for r in records
+    ]
+    supabase.table("expenses").insert(rows_to_insert).execute()
 
 
 def build_summary(period: str) -> str:
-    ensure_csv_exists()
     now = datetime.now(TZ_TW)
-    today_prefix = now.strftime("%Y-%m-%d")
-    month_prefix = now.strftime("%Y-%m")
+    today_str = now.strftime("%Y-%m-%d")
 
+    if period == "今天":
+        resp = (
+            supabase.table("expenses")
+            .select("amount")
+            .eq("expense_date", today_str)
+            .execute()
+        )
+    elif period == "本月":
+        month_start = now.strftime("%Y-%m-01")
+        if now.month == 12:
+            next_month_start = f"{now.year + 1}-01-01"
+        else:
+            next_month_start = f"{now.year}-{now.month + 1:02d}-01"
+
+        resp = (
+            supabase.table("expenses")
+            .select("amount")
+            .gte("expense_date", month_start)
+            .lt("expense_date", next_month_start)
+            .execute()
+        )
+    else:
+        return "不支援的查詢區間"
+
+    rows = resp.data or []
+    count = len(rows)
     total = 0.0
-    count = 0
-
-    with open(CSV_FILE, mode="r", newline="", encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            # 優先以「消費日期」統計，若舊資料沒有該欄位則退回「時間」
-            date_str = (row.get("消費日期") or row.get("時間") or "").strip()
-            amt_str = (row.get("金額") or "0").strip()
-            try:
-                amt = float(amt_str)
-            except ValueError:
-                continue
-
-            if period == "今天" and date_str.startswith(today_prefix):
-                total += amt
-                count += 1
-            elif period == "本月" and date_str.startswith(month_prefix):
-                total += amt
-                count += 1
+    for row in rows:
+        try:
+            total += float(row.get("amount", 0))
+        except (TypeError, ValueError):
+            continue
 
     total_display = int(total) if total.is_integer() else round(total, 2)
     return f"{period}花費統計\n筆數：{count} 筆\n總金額：{total_display} 元"
 
 
 def reply_line_message(reply_token: str, text: str) -> None:
-    if not CHANNEL_ACCESS_TOKEN:
+    if not LINE_CHANNEL_ACCESS_TOKEN:
         print("尚未設定 LINE_CHANNEL_ACCESS_TOKEN，無法回覆：", text)
         return
 
     url = "https://api.line.me/v2/bot/message/reply"
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {CHANNEL_ACCESS_TOKEN}",
+        "Authorization": f"Bearer {LINE_CHANNEL_ACCESS_TOKEN}",
     }
     payload = {
         "replyToken": reply_token,
