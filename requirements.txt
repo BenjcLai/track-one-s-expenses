@@ -4,4 +4,4 @@ pymssql
 python-multipart
 openai
 requests
-
+supabase
