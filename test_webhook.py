@@ -47,6 +47,8 @@ def guess_category(item: str) -> str:
         return "醫療"
     if re.search(r"衣|褲|鞋|包|百貨|網購|蝦皮|購物", item):
         return "購物"
+    if re.search(r"冷氣卡", item):
+        return "居住"
     return "其他"
 
 
